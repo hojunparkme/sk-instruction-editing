@@ -2,20 +2,21 @@
 
 A training-free image-editing pipeline that expands a short user request with scene-grounded visual cues retrieved from a structured knowledge repository. The generated instruction is passed to an off-the-shelf editor without task-specific fine-tuning.
 
-<p align="center">
-  <img src="assets/framework.png" alt="Structured-knowledge instruction generation pipeline" width="900">
-</p>
+## At a glance
 
-## Overview
+The editing model needs more than the user's intent: it needs visual details that fit the scene. This project retrieves condition-specific cues and combines them with a VLM scene description to generate an editing instruction, without task-specific fine-tuning.
 
-Short requests such as *“make it rainy”* often provide too little visual detail for an editing model. This project adds an explicit instruction-generation layer:
+| Evaluation | Result |
+| --- | --- |
+| Knowledge repository | 21 conditions, 498 visual cues |
+| FLUX Kontext (110 samples, 3 seeds) | CLIPdir **+0.025**, CLIPout **+0.022** vs. LLM-only |
+| InstructPix2Pix (128 samples, 1 seed) | No statistically significant gain on CLIPdir or CLIPout |
 
-1. a vision-language model describes the visible scene;
-2. deterministic keyword and alias matching retrieves condition-specific cues;
-3. an LLM combines the scene, request, and cues into one concise editing instruction;
-4. FLUX Kontext or InstructPix2Pix performs the edit.
+**What I implemented:** structured cue retrieval, editor-specific prompt construction, LLM instruction generation (32B model with 4-bit NF4 quantization), separate editor runners, result aggregation and statistical evaluation. Shared utilities are packaged in `src/sk_editing/` and covered by CPU unit tests.
 
-The released repository contains **21 condition entries**, **5 typed cue slots**, and **498 visual cues**. No component is fine-tuned for this task.
+The public release includes knowledge data, prompt templates, reference generation scripts and archived sample-level metrics. GPU generation requires external images, model weights and (for MGIE) third-party code. The reported results do not establish a universal performance gain across editors.
+
+[Qualitative results](#qualitative-results) · [Implementation](#implementation-architecture) · [Run and verify](#quick-verification) · [Code map](#repository-contents)
 
 ## Qualitative results
 
@@ -27,7 +28,30 @@ On both rainy-condition examples, **Simple** and **LLM-only** leave the scene la
 
 *The source images are from the Emu Edit test set and remain under CC BY-NC 4.0; this manuscript panel is included for non-commercial research demonstration and attribution.*
 
+## Implementation architecture
+
+```mermaid
+flowchart TD
+    A[Input image] --> V[VLM scene description]
+    B[User request] --> R[Structured cue retrieval]
+    K[Visual knowledge JSON] --> R
+    V --> P[Editor-specific prompt builder]
+    R --> P
+    B --> P
+    P --> L[LLM instruction generation]
+    L --> E[FLUX or IP2P editor]
+    E --> M[Evaluation and statistics]
+    H[Archived result records] --> M
+```
+
+Shared retrieval, prompts, I/O, and result aggregation are packaged in `src/sk_editing/`. Editor-specific generation scripts remain separate to preserve the experimental protocol.
+
 ## Main results
+
+In FLUX, shared-reference CLIPdir improves from 0.158 to 0.183 (paired Wilcoxon p = 0.002) and CLIPout from 0.177 to 0.199 (p < 0.001). Stronger editing comes with lower input preservation. In IP2P, the single-seed comparison does not establish a significant improvement over LLM-only or MGIE.
+
+<details>
+<summary>Full metric tables, confidence intervals and archive precision note</summary>
 
 ### FLUX Kontext
 
@@ -67,19 +91,46 @@ All ten pairwise comparisons are non-significant for both CLIPdir and CLIPout. T
   <img src="assets/clipdir_results.png" alt="Shared-reference CLIPdir results" width="850">
 </p>
 
-## Cross-backbone interpretation
+</details>
 
-The two evaluations preserve the same structured repository and four instruction conditions, but they use **editor-specific inference configurations**:
+## Quick verification
 
-| Component | FLUX Kontext | InstructPix2Pix |
-|---|---|---|
-| Scene model | LLaVA-1.5-7B | MGIE-associated LLaVA-7B-v1 |
-| Scene prompt | Detailed 3–5 sentence template | IP2P/MGIE-specific description template |
-| Instruction system prompt | Names FLUX Kontext | Names InstructPix2Pix |
-| Reasoning handling | Post-process reasoning tags | Closed reasoning-block prefill |
-| Generated instructions | Generated for FLUX | Independently regenerated for IP2P |
+Python 3.10 or later is recommended.
 
-Consequently, comparisons **within** each backbone are controlled, while the FLUX–IP2P comparison is descriptive rather than a causal isolation of the editing backbone. The 102-sample matched subset controls sample composition only. See [`docs/experiment_protocol.md`](docs/experiment_protocol.md).
+```bash
+git clone https://github.com/hojunparkme/sk-instruction-editing.git
+cd sk-instruction-editing
+python -m venv .venv
+source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
+python -m pip install -e .
+
+python -B analysis/statistics.py
+python -B scripts/export_results.py
+python -B scripts/self_check.py
+```
+
+`self_check.py` validates the repository structure, knowledge counts, sample selections, result schemas, reported means, paired statistics, prompt documentation, README links, placeholders, secrets, and Python syntax.
+
+## CPU development checks
+
+From the repository root, in a clean Python environment:
+
+```bash
+python -m pip install -e . -r requirements-dev.txt
+python -B -m pytest -q
+python -B scripts/self_check.py
+```
+
+The unit tests cover isolated behavior without API keys or model weights; the existing self-check verifies archived data and reported metrics. The GitHub Actions workflow is configured to run the CPU checks and build/run the CPU verification image on pushes and pull requests. The workflow itself must pass on GitHub before a remote verification claim can be made.
+
+### Container verification
+
+```bash
+docker build -t sk-editing-check .
+docker run --rm sk-editing-check
+```
+
+This Dockerfile targets CPU-side verification only. It does not package GPU generation, model serving, or external API credentials. Container execution requires Docker; the image is not a production inference service. The Dockerfile is provided for verification; a successful build/run must be confirmed in a Docker-enabled environment.
 
 ## Repository contents
 
@@ -102,28 +153,52 @@ Consequently, comparisons **within** each backbone are controlled, while the FLU
 │   ├── export_results.py
 │   └── self_check.py
 ├── analysis/statistics.py      # bootstrap confidence intervals and Wilcoxon tests
-└── figures/                    # figure-generation utilities
+├── figures/                    # figure-generation utilities
+├── tests/                      # independent CPU unit tests
+├── Dockerfile                  # CPU verification image
+└── .github/workflows/          # automated checks and container verification
 ```
 
 The archived result files retain the original workspace field names. [`results/README.md`](results/README.md) maps them to the paper labels.
 
-## Quick verification
+## Method
 
-Python 3.10 or later is recommended.
+The instruction-generation layer supplies visual conditions that the user need not specify:
 
-```bash
-git clone https://github.com/hojunparkme/sk-instruction-editing.git
-cd sk-instruction-editing
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -e .
+1. a vision-language model describes the visible scene;
+2. deterministic keyword and alias matching retrieves condition-specific cues;
+3. an LLM combines the scene, request, and cues into one concise editing instruction;
+4. FLUX Kontext or InstructPix2Pix performs the edit.
 
-python analysis/statistics.py
-python scripts/export_results.py
-python scripts/self_check.py
-```
+The released repository contains **21 condition entries**, **5 typed cue slots**, and **498 visual cues**. No component is fine-tuned for this task.
 
-`self_check.py` validates the repository structure, knowledge counts, sample selections, result schemas, reported means, paired statistics, prompt documentation, README links, placeholders, secrets, and Python syntax.
+<p align="center">
+  <img src="assets/framework.png" alt="Structured-knowledge instruction generation pipeline" width="900">
+</p>
+
+## Cross-backbone interpretation
+
+The two evaluations preserve the same structured repository and four instruction conditions, but they use **editor-specific inference configurations**:
+
+| Component | FLUX Kontext | InstructPix2Pix |
+|---|---|---|
+| Scene model | LLaVA-1.5-7B | MGIE-associated LLaVA-7B-v1 |
+| Scene prompt | Detailed 3–5 sentence template | IP2P/MGIE-specific description template |
+| Instruction system prompt | Names FLUX Kontext | Names InstructPix2Pix |
+| Reasoning handling | Post-process reasoning tags | Closed reasoning-block prefill |
+| Generated instructions | Generated for FLUX | Independently regenerated for IP2P |
+
+Consequently, comparisons **within** each backbone are controlled, while the FLUX–IP2P comparison is descriptive rather than a causal isolation of the editing backbone. The 102-sample matched subset controls sample composition only. See [`docs/experiment_protocol.md`](docs/experiment_protocol.md).
+
+## Evaluation design
+
+- **CLIPdir:** cosine similarity between the image-space edit direction and the same sample-specific Emu Edit caption direction for every method.
+- **CLIPout:** output-image similarity to one fixed caption per target condition.
+- **CLIPim, L1, DINO:** preservation of the input image.
+- **FLUX statistics:** seed-level scores are averaged per sample before sample-level paired tests.
+- **Uncertainty:** 10,000 bootstrap resamples and paired Wilcoxon signed-rank tests.
+
+The fixed CLIPout captions are in [`data/clipout_captions.json`](data/clipout_captions.json), and every prompt template is documented in [`docs/prompts.md`](docs/prompts.md).
 
 ## Full generation
 
@@ -160,16 +235,6 @@ python scripts/recompute_metrics.py runs/ip2p/manifest.json --device cuda
 ```
 
 Apart from the manuscript qualitative panel in `assets/qualitative_results.png`, source images and generated image files are not redistributed. Model weights and MGIE code are also not redistributed. The scripts are cleaned reference implementations; the included sample-level records are the source of truth for the reported numerical tables. See [`docs/reproducibility.md`](docs/reproducibility.md).
-
-## Evaluation design
-
-- **CLIPdir:** cosine similarity between the image-space edit direction and the same sample-specific Emu Edit caption direction for every method.
-- **CLIPout:** output-image similarity to one fixed caption per target condition.
-- **CLIPim, L1, DINO:** preservation of the input image.
-- **FLUX statistics:** seed-level scores are averaged per sample before sample-level paired tests.
-- **Uncertainty:** 10,000 bootstrap resamples and paired Wilcoxon signed-rank tests.
-
-The fixed CLIPout captions are in [`data/clipout_captions.json`](data/clipout_captions.json), and every prompt template is documented in [`docs/prompts.md`](docs/prompts.md).
 
 ## Implementation and research contributions
 
