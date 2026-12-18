@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import compileall
 import csv
 import hashlib
 import json
 import math
 import re
+import os
 import sys
 from collections import Counter
 from pathlib import Path
@@ -33,6 +33,17 @@ from sk_editing.results import (  # noqa: E402
     ip2p_values,
 )
 from sk_editing.retrieval import StructuredRepository  # noqa: E402
+
+
+def project_files(root: Path):
+    """Walk project files only, never installed environments or Git internals."""
+    excluded = {".git", ".venv", "venv", ".pytest_cache", "build", "dist", ".mypy_cache", ".ruff_cache"}
+    for directory, subdirs, names in os.walk(root, followlinks=False):
+        subdirs[:] = [name for name in subdirs if name not in excluded and not name.endswith(".egg-info") and not (Path(directory) / name).is_symlink()]
+        for name in names:
+            path = Path(directory) / name
+            if not path.is_symlink():
+                yield path
 
 
 class CheckFailure(RuntimeError):
@@ -91,7 +102,7 @@ def check_required_files() -> None:
         "_make_fig3_original.py",
         "migrate_from_workspace.py",
     }
-    present = [path.name for path in ROOT.rglob("*") if path.is_file() and path.name in forbidden_names]
+    present = [path.name for path in project_files(ROOT) if path.is_file() and path.name in forbidden_names]
     require(not present, f"Legacy workspace files remain: {present}")
 
 
@@ -293,7 +304,7 @@ def check_prompt_protocol() -> None:
 
 
 def check_markdown_links_and_placeholders() -> None:
-    markdown_files = list(ROOT.rglob("*.md"))
+    markdown_files = [path for path in project_files(ROOT) if path.suffix == ".md"]
     link_pattern = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
     html_image_pattern = re.compile(r'<img[^>]+src="([^"]+)"', flags=re.IGNORECASE)
     broken: list[str] = []
@@ -320,7 +331,7 @@ def check_markdown_links_and_placeholders() -> None:
     }
     searchable_extensions = {".py", ".md", ".toml", ".txt", ".yml", ".yaml", ".cff"}
     hits: list[str] = []
-    for path in ROOT.rglob("*"):
+    for path in project_files(ROOT):
         if path.resolve() == Path(__file__).resolve():
             continue
         if path.is_file() and path.suffix.lower() in searchable_extensions:
@@ -336,8 +347,8 @@ def check_markdown_links_and_placeholders() -> None:
         re.compile(r"AKIA[0-9A-Z]{16}"),
     ]
     secret_hits = []
-    for path in ROOT.rglob("*"):
-        if path.is_file() and path.stat().st_size < 2_000_000:
+    for path in project_files(ROOT):
+        if path.is_file() and path.name != ".env" and not path.name.startswith(".env.") and path.stat().st_size < 2_000_000:
             text = path.read_text(encoding="utf-8", errors="ignore")
             if any(pattern.search(text) for pattern in secret_patterns):
                 secret_hits.append(str(path.relative_to(ROOT)))
@@ -381,18 +392,10 @@ def check_assets_and_syntax() -> None:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         require(digest == expected_hashes[path.name], f"Canonical paper asset changed: {path.name}")
 
-    success = compileall.compile_dir(ROOT / "src", quiet=1)
-    success &= compileall.compile_dir(ROOT / "scripts", quiet=1)
-    success &= compileall.compile_dir(ROOT / "analysis", quiet=1)
-    success &= compileall.compile_dir(ROOT / "figures", quiet=1)
-    require(bool(success), "Python syntax compilation failed")
-
-    bytecode = list(ROOT.rglob("*.pyc")) + [path for path in ROOT.rglob("__pycache__") if path.is_dir()]
-    for path in bytecode:
-        if path.is_file():
-            path.unlink()
-    for path in sorted((item for item in ROOT.rglob("__pycache__") if item.is_dir()), reverse=True):
-        path.rmdir()
+    # Compile in memory. Do not generate or delete bytecode in the checkout or venv.
+    for directory in ("src", "scripts", "analysis", "figures", "tests"):
+        for path in (ROOT / directory).rglob("*.py"):
+            compile(path.read_text(encoding="utf-8"), str(path), "exec")
 
 
 def main() -> None:
